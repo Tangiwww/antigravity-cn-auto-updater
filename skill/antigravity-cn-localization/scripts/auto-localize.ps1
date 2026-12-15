@@ -357,8 +357,15 @@ function Download-AndVerifyPatch($Release, $Asset, [string]$ClientNorm, [string]
 
 function Stop-AntigravityProcesses {
   Write-Host '[进程] 正在关闭 Antigravity 及语言服务进程...'
-  & taskkill.exe /F /IM Antigravity.exe /T 2>$null | Out-Null
-  & taskkill.exe /F /IM language_server.exe /T 2>$null | Out-Null
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    Get-Process -Name 'Antigravity', 'language_server' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    & cmd.exe /c "taskkill /F /IM Antigravity.exe /T >nul 2>&1" | Out-Null
+    & cmd.exe /c "taskkill /F /IM language_server.exe /T >nul 2>&1" | Out-Null
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
   for ($i = 0; $i -lt 30; $i++) {
     $alive = Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue
     if (-not $alive) { break }
