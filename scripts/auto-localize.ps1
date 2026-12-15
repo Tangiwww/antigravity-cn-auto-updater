@@ -9,9 +9,10 @@
 #>
 [CmdletBinding()]
 param(
-  [ValidateSet('check', 'update', 'detached-update', 'restore')]
+  [ValidateSet('check', 'update', 'detached-update', 'apply-cached', 'restore')]
   [string]$Mode = 'check',
   [string]$AntigravityDir = '',
+  [string]$PatchFile = '',
   [switch]$Force,
   [switch]$NoStart,
   [switch]$NoPrompt
@@ -356,9 +357,14 @@ function Download-AndVerifyPatch($Release, $Asset, [string]$ClientNorm, [string]
 
 function Stop-AntigravityProcesses {
   Write-Host '[进程] 正在关闭 Antigravity 及语言服务进程...'
-  & taskkill.exe /F /IM Antigravity.exe 2>$null | Out-Null
-  & taskkill.exe /F /IM language_server.exe 2>$null | Out-Null
-  Start-Sleep -Seconds 2
+  & taskkill.exe /F /IM Antigravity.exe /T 2>$null | Out-Null
+  & taskkill.exe /F /IM language_server.exe /T 2>$null | Out-Null
+  for ($i = 0; $i -lt 30; $i++) {
+    $alive = Get-Process -Name 'Antigravity' -ErrorAction SilentlyContinue
+    if (-not $alive) { break }
+    Start-Sleep -Milliseconds 500
+  }
+  Start-Sleep -Seconds 1
 }
 
 function Apply-VerifiedPatch($Paths, [string]$PatchPath, [string]$ClientNorm) {
@@ -497,6 +503,33 @@ if ($Mode -eq 'restore') {
   exit 0
 }
 
+if ($Mode -eq 'apply-cached') {
+  if ([string]::IsNullOrWhiteSpace($PatchFile) -or -not (Test-Path -LiteralPath $PatchFile -PathType Leaf)) {
+    Write-Host "[错误] 未找到预下载补丁文件: $PatchFile"
+    exit 1
+  }
+  $patchVer = Read-AsarPackageVersion $PatchFile
+  $patchNorm = Normalize-Ver $patchVer
+  if ($patchNorm -ne $clientNorm) {
+    Write-Host "[安全拦截] 缓存补丁版本 (v$patchVer) 与客户端版本 (v$clientVer) 不一致！"
+    exit 20
+  }
+  if (-not (Test-LocalizedAsar $PatchFile)) {
+    Write-Host '[安全拦截] 缓存补丁缺少汉化指纹！'
+    exit 21
+  }
+  try {
+    Stop-AntigravityProcesses
+    Apply-VerifiedPatch -Paths $paths -PatchPath $PatchFile -ClientNorm $clientNorm
+  } finally {
+    if (-not $NoStart -and (Test-Path -LiteralPath $paths.ExePath -PathType Leaf)) {
+      Write-Host '[启动] 正在重新启动 Antigravity...'
+      Start-Process -FilePath $paths.ExePath
+    }
+  }
+  exit 0
+}
+
 Write-Host ""
 Write-Host "[联网] 正在查询上游仓库 Releases ($UpstreamRepo)..."
 $releases = Fetch-UpstreamReleaseTags
@@ -555,17 +588,19 @@ if ($isLocalized -and ($curSha -eq $patch.Sha256) -and (-not $Force)) {
 if ($Mode -eq 'detached-update') {
   # Used when invoked from inside Antigravity itself:
   # Schedules an interactive Windows task (/IT) that waits 2s, closes Antigravity,
-  # safely replaces app.asar, restarts Antigravity, and cleans up itself.
+  # applies the already-downloaded & verified patch offline, restarts Antigravity,
+  # writes a log, and cleans up itself.
   $taskName = "AntigravityCnUpdate_$(Get-Date -Format 'yyyyMMddHHmmss')"
   $runnerDir = Join-Path $env:LOCALAPPDATA 'AntigravityCnUpdater\run'
   if (-not (Test-Path -LiteralPath $runnerDir -PathType Container)) {
     New-Item -ItemType Directory -Path $runnerDir -Force | Out-Null
   }
   $runnerPs1 = Join-Path $runnerDir "$taskName.ps1"
+  $logFile = Join-Path $env:LOCALAPPDATA 'AntigravityCnUpdater\last-update.log'
   $selfScript = $PSCommandPath
   $runnerCode = @"
 Start-Sleep -Seconds 2
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$($selfScript -replace "'","''")' -Mode update -AntigravityDir '$($paths.BaseDir -replace "'","''")' -NoPrompt $(if ($Force) { '-Force' } else { '' }) $(if ($NoStart) { '-NoStart' } else { '' })
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$($selfScript -replace "'","''")' -Mode apply-cached -AntigravityDir '$($paths.BaseDir -replace "'","''")' -PatchFile '$($patch.Path -replace "'","''")' $(if ($NoStart) { '-NoStart' } else { '' }) *>&1 | Out-File -FilePath '$($logFile -replace "'","''")' -Encoding utf8
 & schtasks.exe /Delete /TN '$taskName' /F 2>`$null | Out-Null
 Remove-Item -LiteralPath '$($runnerPs1 -replace "'","''")' -Force -ErrorAction SilentlyContinue
 "@
@@ -581,7 +616,7 @@ Remove-Item -LiteralPath '$($runnerPs1 -replace "'","''")' -Force -ErrorAction S
     & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null
     throw "触发任务计划失败 (退出码 $LASTEXITCODE)"
   }
-  Write-Host "[已启动] Antigravity 将在 2 秒后自动重启并应用 $($matchedRel.Tag) 汉化补丁！"
+  Write-Host "[已启动] Antigravity 将在 2 秒后自动重启并应用 $($matchedRel.Tag) 汉化补丁（日志：$logFile）！"
   exit 0
 }
 
